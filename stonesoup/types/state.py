@@ -1260,3 +1260,45 @@ class CompositeState(Type):
 
 
 State.register(CompositeState)  # noqa: E305
+
+class RandomMatrixState(State):
+    """
+    Random Matrix ground truth state.
+
+    This state class extends :class:`~.State` by including a random matrix
+    parameter to represent the spatial extent of an extended target. The extent
+    is described by a positive-definite symmetric matrix, which encodes the
+    shape and orientation of an ellipsoidal region in d-dimensional space.
+
+    Attributes
+    ----------
+    shape_matrix : :class:`~.CovarianceMatrix`
+        Positive-definite (d×d) extent/shape matrix ``X`` describing the
+        target's ellipsoidal extent in the Random Matrix model.
+    """
+    shape_matrix: CovarianceMatrix = Property(
+        doc=(
+            "Positive-definite extent/shape matrix X (d×d) describing the target's "
+            "ellipsoidal extent used in Random Matrix models."
+        )
+    )
+
+
+class RandomMatrixGaussianState(GaussianState):
+    """Joint kinematic–extent state for Random Matrix models
+    Combines a Gaussian kinematic state (mean/covariance) with an
+    ellipsoidal extent encoded by a positive-definite shape matrix.
+    """
+
+    shape_matrix: CovarianceMatrix = Property(
+        doc=(
+            "Positive-definite extent/shape matrix X (d×d) describing the target's "
+            "ellipsoidal extent used in Random Matrix models."
+        ),
+        default=np.eye(2)
+    )
+
+    alpha: float = Property(
+        doc="Inverse Wishart degrees parameter",
+        default=1.0,
+    )

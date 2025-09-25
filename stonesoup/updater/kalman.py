@@ -4,10 +4,15 @@ import numpy as np
 import scipy.linalg as la
 from functools import lru_cache
 
+from scipy.linalg import cholesky
 from ..base import Property
 from .base import Updater
 from ..types.array import CovarianceMatrix, StateVector
+from ..types.detection import Detection
+from ..types.hypothesis import SingleHypothesis
+from ..types.multihypothesis import MultipleHypothesis
 from ..types.prediction import MeasurementPrediction
+from ..types.state import RandomMatrixGaussianState
 from ..types.update import Update
 from ..models.base import LinearModel
 from ..models.measurement.linear import LinearGaussian
@@ -1034,3 +1039,104 @@ class StochasticIntegrationUpdater(KalmanUpdater):
             Pzp.view(CovarianceMatrix),
             cross_covar=cross_covar,
         )
+
+
+class RandomMatrixKalmanUpdater(KalmanUpdater):
+    """
+        Kalman updater for Random Matrix Gaussian states.
+
+        This updater performs a Bayesian update for extended targets represented
+        with the Random Matrix model. It updates both the kinematic Gaussian state
+        (mean and covariance) and the extent parameters (shape matrix and degrees
+        of freedom).
+
+        The update consists of the following steps:
+
+        1. **Measurement centroid and scatter**
+           All detections assigned to the target are collected. The centroid
+           :math:`\\bar{y}` and the scatter matrix :math:`Y` are computed.
+
+        2. **Effective measurement noise**
+           The sensor noise covariance is inflated with a term derived from the
+           predicted extent (shape matrix :math:`X`) scaled by
+           :math:`z_d = 1 / (d+2)`, and divided by :math:`n` (number of detections).
+           This produces the effective covariance :math:`\\tilde{R}` used in the
+           kinematic update.
+
+        3. **Kinematic update**
+           A standard Kalman update is performed using the centroid :math:`\\bar{y}`
+           as a synthetic measurement with covariance :math:`\\tilde{R}`.
+
+        4. **Extent update**
+           Two correction terms are computed:
+           - :math:`N_{\\text{hat}}` accounts for the innovation, i.e. the
+             displacement of the centroid from the predicted measurement.
+           - :math:`Z_{\\text{hat}}` accounts for the scatter of detections around
+             the centroid.
+           These are transformed via square-root factors of :math:`X`,
+           :math:`S^{-1}`, and :math:`Y^{-1}`.
+
+           The updated extent parameters are
+           .. math::
+               \\alpha^+ = \\alpha + n, \\\\
+               X^+ = \\frac{1}{\\alpha^+}
+                     (\\alpha X + N_{\\text{hat}} + Z_{\\text{hat}}).
+
+        Returns
+        -------
+        :class:`~.RandomMatrixGaussianState`
+            The posterior Random Matrix Gaussian state, containing:
+            - the updated kinematic state vector and covariance,
+            - the updated shape matrix :math:`X^+`,
+            - the updated degrees-of-freedom parameter :math:`\\alpha^+`.
+        """
+
+    def update(self, hypothesis: MultipleHypothesis, **kwargs):
+
+        assert isinstance(hypothesis, MultipleHypothesis)
+        assert hypothesis.single_hypotheses     # empty list not allowed
+        state: RandomMatrixGaussianState = hypothesis.single_hypotheses[0].prediction
+        R = hypothesis.single_hypotheses[0].measurement.measurement_model.noise_covar
+
+        # Centroid and scatter
+        Ys = [hypo.measurement.state_vector.reshape(-1, 1) for hypo in hypothesis.single_hypotheses]
+        n = len(Ys)
+        y_bar = sum(Ys) / n
+        Y = sum([(y - y_bar) @ (y - y_bar).T for y in Ys])
+        d = state.shape_matrix.shape[0]
+        z_d = 1.0 / (d + 2)  # uniform-in-ellipsoid result
+
+        # --- Kinematic KF update with inflated measurement noise
+
+        Y_minus = state.shape_matrix * z_d + R
+        R_tilde = Y_minus / n
+        measurement_model_tilde = LinearGaussian(ndim_state=self.measurement_model.ndim_state,
+                                                mapping=(0, 2),
+                                                noise_covar=R_tilde)
+
+        msr_tilde = Detection(y_bar,
+                              timestamp=state.timestamp,
+                              measurement_model=measurement_model_tilde)
+
+        hypothesis = SingleHypothesis(state, msr_tilde)
+        hypothesis.measurement_prediction = self.predict_measurement(
+                state, measurement_model=measurement_model_tilde, **kwargs)
+        kinematic_posterior = super().update(hypothesis)
+
+        S = hypothesis.measurement_prediction.covar
+        nu = y_bar - hypothesis.measurement_prediction.state_vector
+
+        X_sqrt = cholesky(state.shape_matrix)
+        S_inv_sqrt = cholesky(np.linalg.inv(S))
+        Y_minus_inv_sqrt = cholesky(np.linalg.inv(Y_minus))
+        N_hat = X_sqrt @ S_inv_sqrt @ np.outer(nu, nu) @ S_inv_sqrt.T @ X_sqrt.T
+        Z_hat = X_sqrt @ Y_minus_inv_sqrt @ Y @ Y_minus_inv_sqrt.T @ X_sqrt.T
+        alpha_plus = state.alpha + n
+        X_plus = (1 / alpha_plus) * (state.alpha * state.shape_matrix + N_hat + Z_hat)
+
+        return RandomMatrixGaussianState(
+            state_vector=kinematic_posterior.state_vector,
+            shape_matrix=X_plus,
+            alpha=alpha_plus,
+            covar=kinematic_posterior.covar,
+            timestamp=state.timestamp)

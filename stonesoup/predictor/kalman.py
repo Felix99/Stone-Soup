@@ -15,6 +15,7 @@ from ..models.control import ControlModel
 from ..models.control.linear import LinearControlModel
 from ..functions import (gauss2sigma, unscented_transform, cubature_transform,
                          cub_points_and_tf)
+from ..types.state import RandomMatrixGaussianState
 
 
 class KalmanPredictor(Predictor):
@@ -708,3 +709,42 @@ class StochasticIntegrationPredictor(KalmanPredictor):
             transition_model=self.transition_model,
             prior=prior,
         )
+
+
+class RandomMatrixKalmanPredictor(KalmanPredictor):
+    """
+        Kalman predictor for Random Matrix Gaussian states.
+
+        This predictor extends :class:`~.KalmanPredictor` by propagating both the
+        kinematic Gaussian state and the Random Matrix extent parameters used for
+        extended target tracking.
+
+        The kinematic state (mean and covariance) is predicted using the standard
+        Kalman filter prediction step, while the extent confidence parameter
+        :math:`\\alpha` is propagated with an exponential decay controlled by the
+        :py:attr:`~tau` parameter.
+
+        Attributes
+        ----------
+        tau : float, optional
+            Time constant for the exponential decay of the certainty in the extent
+            (shape) matrix. A large value corresponds to slowly decaying certainty
+            (i.e. nearly constant shape assumption), while a small value results
+            in faster decay (more flexibility for the extent to change).
+            Default is 1.0.
+        """
+    tau: float = Property(
+        doc="Decay parameter for the certainty on the shape extension. Large values -> quite constant shape; Small values -> flexible shape",
+        default=1.0
+    )
+
+    def predict(self, prior: RandomMatrixGaussianState, timestamp=None, control_input=None, **kwargs):
+        predicted_state = super().predict(prior, timestamp=timestamp, control_input=control_input, **kwargs)
+        alpha_minus = 2 + np.exp(-(timestamp - prior.timestamp).seconds / self.tau) * (prior.alpha - 2)
+
+        return RandomMatrixGaussianState(
+            state_vector=predicted_state.state_vector,
+            shape_matrix=prior.shape_matrix,
+            alpha=alpha_minus,
+            covar=predicted_state.covar,
+            timestamp=timestamp)
